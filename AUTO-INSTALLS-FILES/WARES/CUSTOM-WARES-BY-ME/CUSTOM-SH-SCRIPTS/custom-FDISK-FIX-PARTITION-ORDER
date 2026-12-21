@@ -1,0 +1,187 @@
+#!/bin/bash
+# Set custom whiptail colors for a better user interface.
+export NEWT_COLORS='
+root=brightblue,gray
+border=gray,red
+window=brown,blue
+shadow=green,brightred
+title=white,brightred
+button=cyan,lightray
+actbutton=black,yellow
+checkbox=brightred,black
+actcheckbox=gray,white
+entry=white,gray
+label=black,magenta
+listbox=white,gray
+actlistbox=black,yellow
+textbox=brightred,black
+acttextbox=black,yellow
+helpline=brightblue,cyan
+roottext=brightmagenta,black
+emptyscale=magenta,gray
+fullscale=brightgreen,green
+disentry=brightmagenta,magenta
+compactbutton=magenta,gray
+actsellistbox=white,black
+sellistbox=green,gray'
+
+if [[ -f "/tmp/custom-FIX-PARTITION-ORDER-PARTITIONS.tmp" ]]; then
+	rm -f /tmp/custom-FIX-PARTITION-ORDER-PARTITIONS.tmp
+fi
+
+printf "%s\n" "HELP-/-ABOUT" >/tmp/custom-FIX-PARTITION-ORDER-PARTITIONS.tmp
+lsblk -dn -p -b -o NAME,TYPE,SIZE |
+	awk '($2 == "disk" || $2 == "loop") && $3 > 0 && $1 ~ /^\/dev\/(nvme[0-9]+n[0-9]+|sd[a-z]+|mmcblk[0-9]+|loop[0-9]+)$/ { print $1 }' \
+		>>/tmp/custom-FIX-PARTITION-ORDER-PARTITIONS.tmp
+sort -V -o /tmp/custom-FIX-PARTITION-ORDER-PARTITIONS.tmp /tmp/custom-FIX-PARTITION-ORDER-PARTITIONS.tmp
+
+# Build menu entries with lsblk details (root device uuid only; fs/label fall back to child partitions)
+format_device_info() {
+	local dev="$1"
+	local lsblk_out
+	lsblk_out=$(lsblk -n -P -o TYPE,SIZE,FSTYPE,LABEL,UUID,PTTYPE,MODEL "$dev" 2>/dev/null)
+	if [ -z "$lsblk_out" ]; then
+		printf "%s" "$dev"
+		return
+	fi
+
+	printf "%s\n" "$lsblk_out" | awk -v dev="$dev" '
+		function getval(line, key,    re, s) {
+			re = "(^| )" key "=\"[^\"]*\""
+			if (match(line, re)) {
+				s = substr(line, RSTART, RLENGTH)
+				sub("(^| )" key "=\"", "", s)
+				sub("\"$", "", s)
+				gsub(/[[:space:]]+/, " ", s)
+				sub(/^ /, "", s)
+				sub(/ $/, "", s)
+				return s
+			}
+			return ""
+		}
+		function add_uniq(seen, order, val) {
+			if (val == "") return
+			if (!(val in seen)) {
+				seen[val] = 1
+				order[++order["__n"]] = val
+			}
+		}
+		function join_order(order, sep,    i, out) {
+			out = ""
+			for (i = 1; i <= order["__n"]; i++) {
+				out = (out == "" ? "" : out sep) order[i]
+			}
+			return out
+		}
+		{
+			size   = getval($0, "SIZE")
+			fstype = getval($0, "FSTYPE")
+			label  = getval($0, "LABEL")
+			uuid   = getval($0, "UUID")
+			pttype = getval($0, "PTTYPE")
+			model  = getval($0, "MODEL")
+
+			if (NR == 1) {
+				d_size   = size
+				d_fs     = fstype
+				d_label  = label
+				d_uuid   = uuid
+				d_pttype = pttype
+				d_model  = model
+			} else {
+				add_uniq(p_fs_seen, p_fs, fstype)
+				add_uniq(p_lbl_seen, p_lbl, label)
+			}
+		}
+		END {
+			fs_out   = (d_fs    != "" ? d_fs    : join_order(p_fs, ","))
+			lbl_out  = (d_label != "" ? d_label : join_order(p_lbl, ","))
+			uuid_out = d_uuid
+
+			line = sprintf("%-12s", dev)
+			if (d_size   != "") line = line sprintf(" | %-6s", d_size)
+			if (d_pttype != "") line = line " | " d_pttype
+			if (fs_out   != "") line = line " | fs:" fs_out
+			if (lbl_out  != "") line = line " | lbl:" lbl_out
+			if (d_model  != "") line = line " | " d_model
+			if (uuid_out != "") line = line " | uuid:" uuid_out
+			print line
+		}
+	'
+}
+
+DEVICES=()
+MENU_ITEMS=()
+INDEX=1
+while IFS= read -r ENTRY; do
+	[ -z "$ENTRY" ] && continue
+	DEVICES+=("$ENTRY")
+	if [ "$ENTRY" = "HELP-/-ABOUT" ]; then
+		MENU_ITEMS+=("$INDEX" "HELP-/-ABOUT")
+	else
+		MENU_ITEMS+=("$INDEX" "$(format_device_info "$ENTRY")")
+	fi
+	INDEX=$((INDEX + 1))
+done </tmp/custom-FIX-PARTITION-ORDER-PARTITIONS.tmp
+
+PART_ITEMS_COUNT="${#DEVICES[@]}"
+
+# Check if any devices were found
+if [ "$PART_ITEMS_COUNT" -le 1 ]; then
+	whiptail --title "Error" --msgbox "No suitable storage devices found (nvme, sd, mmcblk)." 0 0
+	exit 1
+fi
+
+echo
+SELECTION=$(whiptail --scrolltext --title "SELECT STORAGE DEVICE [TO FIX PARTITION ORDER - FDISK]" --menu "Select STORAGE DEVICE" 0 0 "$PART_ITEMS_COUNT" "${MENU_ITEMS[@]}" 3>&1 1>&2 2>&3)
+
+if [ -z "$SELECTION" ]; then
+	exit
+fi
+
+CHOICE_DEVICE="${DEVICES[$((SELECTION - 1))]}"
+
+if [ "$CHOICE_DEVICE" == "HELP-/-ABOUT" ]; then
+	show_help() {
+		cat <<'EOF'
+fdisk-fix-partition-order: A script to fix the partition table order on a disk.
+
+DESCRIPTION:
+  This script uses the 'fdisk' utility to correct the order of partitions in a disk's partition table. This is useful in situations where partitions were not created sequentially (e.g., sda1, sda3, sda2). The 'fix' command in fdisk reorders the entries to be sequential (e.g., sda1, sda2, sda3).
+
+USAGE:
+  sudo ./custom-FDISK-FIX-PARTITION-ORDER
+
+WARNING:
+  - This operation directly modifies the partition table of a storage device.
+  - While generally safe, there is always a risk of data loss when modifying partition tables.
+  - IT IS STRONGLY RECOMMENDED TO BACK UP ALL IMPORTANT DATA before proceeding.
+  - The script must be run with root privileges (sudo).
+
+EXECUTION FLOW:
+  1. The script detects available storage devices (NVMe, SATA, MMC).
+  2. It presents a menu for you to select the target device.
+  3. It asks for a final confirmation before running the fdisk command.
+  4. If confirmed, it automatically sends the "fix partition order" command sequence to fdisk.
+EOF
+	}
+	show_help
+	echo -e "\n"
+	read -r -s -p "Press ENTER to exit..."
+	exit 0
+fi
+
+if whiptail --title ":: Sanity Check ::" --yesno " [fdisk] fix partition order Will run on DEVICE :: [ $CHOICE_DEVICE ] :: Proceed ?" 0 0 3>&1 1>&2 2>&3; then
+
+	sudo fdisk $CHOICE_DEVICE <<EOF
+x
+f
+r
+w
+q
+EOF
+
+else
+	echo "USER ABORTED"
+	exit
+fi

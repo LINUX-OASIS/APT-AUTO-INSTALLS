@@ -1,0 +1,1653 @@
+#!/usr/bin/env bash
+# ==============================================================================
+#
+#                        CUSTOM REMOTE WEBCAM (TUI)
+#
+#  Profile-driven SSH webcam streaming and recording manager using Whiptail.
+#
+#  Profiles are saved as plain key=value files under:
+#    ${XDG_CONFIG_HOME:-$HOME/.config}/custom-REMOTE-WEBCAM/profiles/<slug>.conf
+#  Logs are written to:
+#    ${XDG_STATE_HOME:-$HOME/.local/state}/custom-REMOTE-WEBCAM/application.log
+#
+#  Architecture:
+#    - Local host: Runs this Whiptail TUI, manages profiles in XDG config, opens
+#      an SSH session to the remote host, optionally saves a local Matroska copy
+#      via `tee`, and optionally displays a live preview via `ffplay`.
+#    - Remote host: Runs FFmpeg reading V4L2 video + PulseAudio/PipeWire audio,
+#      encoding H.264/AAC into Matroska over stdout (and optionally a remote
+#      file), while watching SSH stdin (FD 3) for EOF to finalize cleanly.
+#    - Superior Pattern: Dynamic profile menus map numeric tags to real profile
+#      paths via an associative array (`value_map`).
+#    - Dialog sizing: Uses whiptail dynamic auto-sizing (WT_HEIGHT=0 WT_WIDTH=0).
+#    - Self-healing: Auto-checks and automatically attempts to install missing
+#      local dependencies at startup, and checks/offers to install remote
+#      dependencies when connecting (apt, dnf, pacman, zypper).
+#
+#  Dependencies:
+#    - Local:  bash 4.4+, whiptail, openssh-client, coreutils, findutils, gawk,
+#              grep, plus ffmpeg (`ffplay` for live preview) and less (optional)
+#    - Remote: bash, coreutils, grep, ffmpeg (v4l2, pulse, libx264, aac),
+#              v4l-utils (`v4l2-ctl`), plus wpctl/pactl/amixer for auto-unmute
+#
+# ==============================================================================
+
+# ==============================================================================
+# APT DEPENDENCIES (Debian / Ubuntu)
+#
+# Local machine (where you run this script):
+#   sudo apt install whiptail -y
+#   sudo apt install openssh-client -y
+#   sudo apt install bash -y
+#   sudo apt install coreutils -y
+#   sudo apt install findutils -y
+#   sudo apt install gawk -y
+#   sudo apt install grep -y
+#   sudo apt install ffmpeg -y           # required for live preview (ffplay)
+#   sudo apt install less -y             # optional (log viewer)
+#
+# Remote machine (the webcam host):
+#   sudo apt install openssh-server -y   # required for SSH access (not auto-installed)
+#   sudo apt install bash -y
+#   sudo apt install coreutils -y
+#   sudo apt install grep -y
+#   sudo apt install ffmpeg -y           # needs v4l2, pulse, libx264, aac support
+#   sudo apt install v4l-utils -y        # v4l2-ctl (checked by remote dep check)
+#   sudo apt install pipewire-pulse -y   # or pulseaudio (audio server for -f pulse)
+#   sudo apt install pulseaudio-utils -y # optional (auto-unmute via pactl; or wireplumber / alsa-utils)
+# ==============================================================================
+
+# ==============================================================================
+# SECTION 1: Strict Mode, Version Check & Configuration
+# ==============================================================================
+
+set -Eeuo pipefail
+IFS=$'\n\t'
+umask 077
+
+# Enforce Bash 4.4+ early (required for associative arrays and `${var@Q}` quoting).
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+	printf 'Error: %s requires Bash 4.4 or newer (found %s).\n' "${0##*/}" "$BASH_VERSION" >&2
+	exit 1
+fi
+
+readonly APP_NAME="CUSTOM REMOTE WEBCAM"
+readonly APP_ID="custom-REMOTE-WEBCAM"
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/${APP_ID}"
+readonly PROFILE_DIR="${CONFIG_DIR}/profiles"
+readonly LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/${APP_ID}"
+readonly LOG_FILE="${LOG_DIR}/application.log"
+
+# Dynamic whiptail auto-sizing (matches the rest of the customs-only suite).
+readonly WT_HEIGHT=0
+readonly WT_WIDTH=0
+
+# High-contrast Whiptail colour theme (Newt).
+export NEWT_COLORS='
+root=white,black
+border=cyan,black
+window=white,black
+shadow=black,gray
+title=brightcyan,black
+button=black,yellow
+actbutton=white,brightcyan
+checkbox=brightcyan,black
+actcheckbox=black,brightcyan
+entry=black,brightcyan
+label=brightcyan,black
+listbox=white,black
+actlistbox=black,brightcyan
+textbox=white,black
+acttextbox=black,brightcyan
+helpline=cyan,black
+roottext=cyan,black
+emptyscale=black,black
+fullscale=black,cyan
+disentry=gray,black
+compactbutton=white,black
+actsellistbox=white,blue
+sellistbox=cyan,black
+'
+
+# Single source of truth for the profile schema (defaults + save order + wizard prompts).
+# To add a new profile field:
+#   1. Append the key name to PROFILE_KEYS (determines on-disk write order).
+#   2. Add its default value to PROFILE_DEFAULTS.
+#   3. Add "KEY|Prompt label" to PROFILE_TEXT_FIELDS (or a custom prompt in profile_wizard).
+#   4. Add a validation rule in validate_profile and wire it into build_remote_script/session logic.
+readonly -a PROFILE_KEYS=(
+	NAME TARGET SSH_PORT VIDEO_DEV AUDIO_DEV SIZE FPS INPUT_FORMAT
+	CRF AUDIO_BITRATE SAVE_MODE DISPLAY_MODE LOCAL_FILE REMOTE_FILE UNMUTE_REMOTE
+)
+
+readonly -A PROFILE_DEFAULTS=(
+	[NAME]=""
+	[TARGET]="osimage@192.168.1.64"
+	[SSH_PORT]="22"
+	[VIDEO_DEV]="/dev/video0"
+	[AUDIO_DEV]="default"
+	[SIZE]="1280x720"
+	[FPS]="30"
+	[INPUT_FORMAT]="mjpeg"
+	[CRF]="23"
+	[AUDIO_BITRATE]="128k"
+	[SAVE_MODE]="local"
+	[DISPLAY_MODE]="live"
+	[LOCAL_FILE]=""
+	[REMOTE_FILE]=""
+	[UNMUTE_REMOTE]="true"
+)
+
+readonly -a PROFILE_TEXT_FIELDS=(
+	"TARGET|SSH target (USER@HOST)"
+	"SSH_PORT|SSH port"
+	"VIDEO_DEV|Remote video device"
+	"AUDIO_DEV|Remote audio source"
+	"SIZE|Video resolution (WIDTHxHEIGHT)"
+	"FPS|Video frames per second"
+	"INPUT_FORMAT|Video input format (mjpeg, yuyv422, auto)"
+	"CRF|H.264 CRF quality (0-51; lower is better)"
+	"AUDIO_BITRATE|Audio bitrate (e.g. 128k)"
+)
+
+# Local commands required by the script itself (whiptail is bootstrapped first).
+readonly -a REQUIRED_LOCAL_CMDS=(
+	bash ssh tee mkfifo mkdir touch chmod date tr du dirname
+	mktemp sort cat rm sleep seq find awk grep
+)
+# Optional local commands (`ffplay` is required only for live-preview mode).
+readonly -a OPTIONAL_LOCAL_CMDS=(ffplay less)
+
+# ==============================================================================
+# SECTION 2: Runtime State
+# ==============================================================================
+
+# Shared return slot for list-returning helpers (avoids subshell overhead).
+declare -a REPLY_ARRAY=()
+
+# Currently loaded profile key/value map (parsed line-by-line, never sourced).
+declare -A P=()
+
+# Remote transport & dependency check state.
+declare -a SSH_ARGS=()
+REMOTE_SCRIPT=""
+declare -a REMOTE_MISSING_PKGS=()
+declare -a REMOTE_MISSING_CAPS=()
+declare -a REMOTE_AUDIO_TOOLS=()
+REMOTE_NEED_AUDIO_CTRL=false
+
+# Active session state (mutated by start_session and torn down by cleanup_session).
+SESSION_ACTIVE=false
+TMP_DIR=""
+CTRL_FIFO=""
+STREAM_FIFO=""
+SESSION_PID=""
+LOCAL_FILE=""
+REMOTE_FILE=""
+
+# ==============================================================================
+# SECTION 3: Core Utilities & Logging
+# ==============================================================================
+
+log() {
+	[[ -d "$LOG_DIR" ]] && command -v date >/dev/null 2>&1 || return 0
+	printf '[%s] %s\n' "$(date '+%F %T')" "$*" >>"$LOG_FILE"
+}
+
+command_exists() {
+	command -v "$1" >/dev/null 2>&1
+}
+
+# Quote a string using single quotes so it passes safely through any remote
+# login shell (sh, bash, dash, zsh, fish) without variable/escape expansion.
+posix_quote() {
+	printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
+# Expand a leading "~" or "~/" without altering "~user/..." paths.
+expand_tilde() {
+	local path="$1"
+	case "$path" in
+	"~") printf '%s' "$HOME" ;;
+	"~/"*) printf '%s/%s' "$HOME" "${path:2}" ;;
+	*) printf '%s' "$path" ;;
+	esac
+}
+
+# Deduplicate arguments while preserving order; writes unique items to `REPLY_ARRAY`.
+dedupe_items() {
+	local item
+	local -A seen=()
+	REPLY_ARRAY=()
+	for item in "$@"; do
+		[[ -n "$item" ]] || continue
+		if [[ ! -v "seen[$item]" ]]; then
+			seen["$item"]=1
+			REPLY_ARRAY+=("$item")
+		fi
+	done
+}
+
+# Drain any buffered keypresses (e.g. from Ctrl+C or ffplay quit) before pausing,
+# otherwise the terminal immediately skips the "Press Enter" prompt.
+pause_terminal() {
+	local message="${1:-Recording session finished. Press Enter once to return to the main menu...}"
+	local discard
+	if [[ -r /dev/tty ]]; then
+		while IFS= read -r -n 1 -t 0.01 discard </dev/tty 2>/dev/null; do
+			:
+		done
+		printf '\n%s' "$message"
+		IFS= read -r _ </dev/tty || true
+	else
+		printf '\n%s' "$message"
+		IFS= read -r _ || true
+	fi
+	printf '\n'
+}
+
+# Join arguments with a single space regardless of the global IFS ($'\n\t').
+join_spaces() {
+	local IFS=' '
+	printf '%s' "$*"
+}
+
+# Execute a command with /dev/tty connected to stdin when available so sudo
+# prompts still work when invoked from inside the whiptail TUI.
+run_with_tty() {
+	if [[ -r /dev/tty ]]; then
+		"$@" </dev/tty
+	else
+		"$@"
+	fi
+}
+
+# ==============================================================================
+# SECTION 4: Whiptail UI Helpers
+# ==============================================================================
+
+# --- Standard message and confirmation dialogs (auto-sized via WT_HEIGHT/WT_WIDTH) ---
+
+info() {
+	whiptail --title "$APP_NAME" --msgbox "$*" "$WT_HEIGHT" "$WT_WIDTH"
+}
+
+warn() {
+	whiptail --title "$APP_NAME - Warning" --msgbox "$*" "$WT_HEIGHT" "$WT_WIDTH"
+}
+
+error() {
+	whiptail --title "$APP_NAME - Error" --msgbox "$*" "$WT_HEIGHT" "$WT_WIDTH"
+}
+
+confirm() {
+	whiptail --title "$APP_NAME - Confirmation" --yesno "$*" "$WT_HEIGHT" "$WT_WIDTH"
+}
+
+tui_infobox() {
+	local title="$1" message="$2"
+	whiptail --title "$title" --infobox "$message" "$WT_HEIGHT" "$WT_WIDTH"
+}
+
+tui_scrollmsg() {
+	local title="$1" message="$2"
+	whiptail --title "$title" --scrolltext --msgbox "$message" "$WT_HEIGHT" "$WT_WIDTH"
+}
+
+tui_textbox() {
+	local title="$1" file="$2"
+	whiptail --title "$title" --scrolltext --textbox "$file" "$WT_HEIGHT" "$WT_WIDTH"
+}
+
+tui_yesno_default() {
+	local title="$1" prompt="$2" default="$3"
+	if [[ "$default" == "true" ]]; then
+		whiptail --defaultyes --title "$title" --yesno "$prompt" "$WT_HEIGHT" "$WT_WIDTH"
+	else
+		whiptail --defaultno --title "$title" --yesno "$prompt" "$WT_HEIGHT" "$WT_WIDTH"
+	fi
+}
+
+# Capture-style wrappers swap stdout/stderr via FD 3 because whiptail writes
+# the TUI to stderr and prints the user's selection to stderr by default.
+tui_input() {
+	local title="$1" prompt="$2" default="${3:-}" result
+	result="$(whiptail --title "$title" --inputbox "$prompt" "$WT_HEIGHT" "$WT_WIDTH" "$default" 3>&1 1>&2 2>&3)" || return 1
+	REPLY="$result"
+}
+
+tui_menu() {
+	local title="$1" prompt="$2"
+	shift 2
+	whiptail --title "$title" --menu "$prompt" "$WT_HEIGHT" "$WT_WIDTH" 0 "$@" 3>&1 1>&2 2>&3
+}
+
+# ==============================================================================
+# SECTION 5: Dependency Management (Local)
+# ==============================================================================
+
+detect_package_manager() {
+	if command_exists apt-get; then
+		printf 'apt'
+	elif command_exists dnf; then
+		printf 'dnf'
+	elif command_exists pacman; then
+		printf 'pacman'
+	elif command_exists zypper; then
+		printf 'zypper'
+	else
+		return 1
+	fi
+}
+
+# Map a logical command name to the distro-specific package name.
+# Keeps all package-manager quirks in one place for easy maintenance.
+package_for_command() {
+	local pm="$1" cmd="$2"
+	case "$cmd" in
+	whiptail)
+		case "$pm" in
+		apt) printf 'whiptail' ;;
+		dnf | zypper) printf 'newt' ;;
+		pacman) printf 'libnewt' ;;
+		esac
+		;;
+	ssh)
+		case "$pm" in
+		apt) printf 'openssh-client' ;;
+		dnf) printf 'openssh-clients' ;;
+		pacman | zypper) printf 'openssh' ;;
+		esac
+		;;
+	tee | mkfifo | mkdir | touch | chmod | date | tr | du | dirname | mktemp | sort | cat | rm | sleep | seq)
+		printf 'coreutils'
+		;;
+	find) printf 'findutils' ;;
+	awk) printf 'gawk' ;;
+	ffplay) printf 'ffmpeg' ;;
+	bash | grep | less) printf '%s' "$cmd" ;;
+	*) printf '%s' "$cmd" ;;
+	esac
+}
+
+# Build a deduplicated package list in `REPLY_ARRAY` for the given commands.
+map_commands_to_packages() {
+	local pm="$1"
+	shift
+	local cmd pkg
+	local -a mapped=()
+	for cmd in "$@"; do
+		pkg="$(package_for_command "$pm" "$cmd")"
+		mapped+=("$pkg")
+	done
+	dedupe_items "${mapped[@]}"
+}
+
+# Collect any missing commands from a given list into `REPLY_ARRAY`.
+find_missing_commands() {
+	local cmd
+	REPLY_ARRAY=()
+	for cmd in "$@"; do
+		command_exists "$cmd" || REPLY_ARRAY+=("$cmd")
+	done
+}
+
+# Run the distro-specific install command for the packages in caller-scoped
+# array `PM_PACKAGES` (passed via dynamic scope so run_with_tty can forward sudo args).
+run_local_pm_install() {
+	local pm="$1"
+	shift
+	case "$pm" in
+	apt) "$@" apt-get update && "$@" apt-get install -y -- "${PM_PACKAGES[@]}" ;;
+	dnf) "$@" dnf install -y -- "${PM_PACKAGES[@]}" ;;
+	pacman) "$@" pacman -Sy --needed --noconfirm -- "${PM_PACKAGES[@]}" ;;
+	zypper) "$@" zypper --non-interactive install -- "${PM_PACKAGES[@]}" ;;
+	esac
+}
+
+# Install packages on the local host using the detected package manager.
+install_local_packages() {
+	local -a PM_PACKAGES=("$@")
+	local -a sudo_cmd=()
+	local pm
+
+	((${#PM_PACKAGES[@]} > 0)) || return 0
+
+	pm="$(detect_package_manager)" || {
+		printf 'No supported package manager found. Install manually: %s\n' "$(join_spaces "${PM_PACKAGES[@]}")" >&2
+		return 1
+	}
+
+	if ((EUID != 0)); then
+		if command_exists sudo; then
+			sudo_cmd=(sudo)
+		else
+			printf 'Root privileges (sudo) are required to install: %s\n' "$(join_spaces "${PM_PACKAGES[@]}")" >&2
+			return 1
+		fi
+	fi
+
+	log "Installing local packages with ${pm}: $(join_spaces "${PM_PACKAGES[@]}")"
+	printf '\nInstalling local packages (%s): %s\n' "$pm" "$(join_spaces "${PM_PACKAGES[@]}")"
+	run_with_tty run_local_pm_install "$pm" "${sudo_cmd[@]}"
+}
+
+# Pre-TUI dependency check run automatically at startup (matches customs-only).
+bootstrap_dependencies() {
+	local IFS=' '
+	local pm
+	local -a missing_req=() missing_opt=() to_install=() packages=()
+
+	find_missing_commands whiptail "${REQUIRED_LOCAL_CMDS[@]}"
+	missing_req=("${REPLY_ARRAY[@]}")
+	find_missing_commands "${OPTIONAL_LOCAL_CMDS[@]}"
+	missing_opt=("${REPLY_ARRAY[@]}")
+
+	((${#missing_req[@]} == 0 && ${#missing_opt[@]} == 0)) && return 0
+
+	((${#missing_req[@]} == 0)) || printf 'Missing required local commands: %s\n' "${missing_req[*]}" >&2
+	((${#missing_opt[@]} == 0)) || printf 'Missing optional local commands: %s\n' "${missing_opt[*]}" >&2
+
+	to_install=("${missing_req[@]}" "${missing_opt[@]}")
+	pm="$(detect_package_manager)" || {
+		if ((${#missing_req[@]} > 0)); then
+			printf 'No supported package manager found (apt, dnf, pacman, zypper); install missing dependencies manually: %s\n' "${missing_req[*]}" >&2
+			exit 1
+		fi
+		printf 'Warning: No supported package manager found; optional commands unavailable: %s\n' "${missing_opt[*]}" >&2
+		return 0
+	}
+
+	map_commands_to_packages "$pm" "${to_install[@]}"
+	packages=("${REPLY_ARRAY[@]}")
+	printf 'Attempting to automatically install missing local packages (%s): %s\n' "$pm" "${packages[*]}"
+
+	if ! install_local_packages "${packages[@]}"; then
+		find_missing_commands whiptail "${REQUIRED_LOCAL_CMDS[@]}"
+		missing_req=("${REPLY_ARRAY[@]}")
+		if ((${#missing_req[@]} > 0)); then
+			printf 'Error: Failed to install required local dependencies: %s\n' "${missing_req[*]}" >&2
+			exit 1
+		fi
+		printf 'Warning: Failed to install optional local packages; continuing.\n' >&2
+		return 0
+	fi
+
+	find_missing_commands whiptail "${REQUIRED_LOCAL_CMDS[@]}"
+	missing_req=("${REPLY_ARRAY[@]}")
+	if ((${#missing_req[@]} > 0)); then
+		printf 'Error: Still missing required local commands after installation: %s\n' "${missing_req[*]}" >&2
+		exit 1
+	fi
+
+	find_missing_commands "${OPTIONAL_LOCAL_CMDS[@]}"
+	missing_opt=("${REPLY_ARRAY[@]}")
+	if ((${#missing_opt[@]} > 0)); then
+		printf 'Warning: Optional local commands still unavailable after installation: %s\n' "${missing_opt[*]}" >&2
+	fi
+}
+
+# Ensure `ffplay` is present locally before launching a live-preview session;
+# prompts to install FFmpeg if missing and re-checks afterward.
+ensure_local_ffplay() {
+	local pm pkg
+	command_exists ffplay && return 0
+
+	confirm "ffplay is not installed locally (required for live-preview mode).\n\nInstall FFmpeg (which normally provides ffplay) now?" || return 1
+
+	pm="$(detect_package_manager)" || {
+		error "No supported package manager found. Install ffmpeg/ffplay manually."
+		return 1
+	}
+	pkg="$(package_for_command "$pm" ffplay)"
+	if ! install_local_packages "$pkg"; then
+		pause_terminal "Local installation failed. Press Enter to continue..."
+		error "Could not install FFmpeg/ffplay."
+		return 1
+	fi
+	pause_terminal "Installation finished. Press Enter to continue..."
+
+	command_exists ffplay || {
+		error "ffplay is still not available after installing FFmpeg.\n\nEnsure your package repository provides ffplay (e.g. full ffmpeg rather than a stripped build)."
+		return 1
+	}
+}
+
+# Check all required and optional local dependencies, offering cross-distro
+# installation for anything missing.
+check_local_dependencies() {
+	local -a missing_req=() missing_opt=() to_install=() packages=()
+	local pm opt summary=""
+
+	find_missing_commands whiptail "${REQUIRED_LOCAL_CMDS[@]}"
+	missing_req=("${REPLY_ARRAY[@]}")
+	find_missing_commands "${OPTIONAL_LOCAL_CMDS[@]}"
+	missing_opt=("${REPLY_ARRAY[@]}")
+
+	if ((${#missing_req[@]} == 0 && ${#missing_opt[@]} == 0)); then
+		info "All local dependencies are installed:\n\n- Required tools (bash, ssh, whiptail, GNU coreutils, find, awk, grep): OK\n- ffplay (live preview): OK\n- less (log pager): OK"
+		return 0
+	fi
+
+	if ((${#missing_req[@]} > 0)); then
+		summary+="Missing REQUIRED local commands:\n$(printf ' - %s\n' "${missing_req[@]}")\n"
+	else
+		summary+="Required local commands: OK\n\n"
+	fi
+	if ((${#missing_opt[@]} > 0)); then
+		summary+="Missing OPTIONAL local commands:\n"
+		for opt in "${missing_opt[@]}"; do
+			case "$opt" in
+			ffplay) summary+=" - ffplay (required for live-preview mode)\n" ;;
+			less) summary+=" - less (optional log pager; whiptail fallback available)\n" ;;
+			esac
+		done
+	fi
+
+	to_install=("${missing_req[@]}" "${missing_opt[@]}")
+	confirm "${summary}\nAttempt to install missing local packages automatically?" || return 0
+
+	pm="$(detect_package_manager)" || {
+		error "No supported package manager found (apt, dnf, pacman, zypper)."
+		return 1
+	}
+	map_commands_to_packages "$pm" "${to_install[@]}"
+	packages=("${REPLY_ARRAY[@]}")
+
+	if install_local_packages "${packages[@]}"; then
+		pause_terminal "Local installation finished. Press Enter to continue..."
+		find_missing_commands whiptail "${REQUIRED_LOCAL_CMDS[@]}"
+		missing_req=("${REPLY_ARRAY[@]}")
+		if ((${#missing_req[@]} > 0)); then
+			error "Still missing required local commands:\n\n$(join_spaces "${missing_req[@]}")"
+			return 1
+		fi
+		info "Local dependency installation completed."
+	else
+		pause_terminal "Local installation failed. Press Enter to continue..."
+		error "Local dependency installation failed."
+		return 1
+	fi
+}
+
+# ==============================================================================
+# SECTION 6: Profile Storage, Validation & CRUD
+# ==============================================================================
+
+# Strip path separators/control characters and trim whitespace from profile names.
+safe_profile_name() {
+	local name="$1"
+	name="${name//\//_}"
+	name="${name//\\/_}"
+	name="$(printf '%s' "$name" | tr -cd '[:alnum:] _.-')"
+	name="${name#"${name%%[![:space:]]*}"}"
+	name="${name%"${name##*[![:space:]]}"}"
+	printf '%s' "$name"
+}
+
+# Map a profile display name to its sanitized `<slug>.conf` path under PROFILE_DIR.
+profile_file_for_name() {
+	local name="$1" slug
+	slug="$(printf '%s' "$name" | tr '[:space:]' '_' | tr -cd '[:alnum:]_.-')"
+	[[ -n "$slug" ]] || return 1
+	printf '%s/%s.conf' "$PROFILE_DIR" "$slug"
+}
+
+# Reset the global profile map `P` to PROFILE_DEFAULTS before loading or creating.
+profile_defaults() {
+	local key
+	P=()
+	for key in "${PROFILE_KEYS[@]}"; do
+		P["$key"]="${PROFILE_DEFAULTS[$key]}"
+	done
+}
+
+# Profiles are parsed line-by-line rather than sourced as shell code, preventing
+# arbitrary code execution from modified config files.
+profile_load() {
+	local file="$1" key value
+	profile_defaults
+	[[ -f "$file" ]] || return 1
+	while IFS='=' read -r key value || [[ -n "${key:-}" ]]; do
+		[[ "$key" =~ ^[A-Z_]+$ ]] || continue
+		[[ -v "P[$key]" ]] || continue
+		P["$key"]="$value"
+	done <"$file"
+	[[ -n "${P[NAME]}" ]]
+}
+
+# Persist the global profile map `P` in PROFILE_KEYS order with 0600 permissions.
+profile_save() {
+	local file="$1" key
+	{
+		for key in "${PROFILE_KEYS[@]}"; do
+			printf '%s=%s\n' "$key" "${P[$key]}"
+		done
+	} >"$file"
+	chmod 600 "$file"
+}
+
+# Emit sorted `.conf` profile paths on stdout; emits nothing if PROFILE_DIR is absent.
+profile_files() {
+	[[ -d "$PROFILE_DIR" ]] || return 0
+	find "$PROFILE_DIR" -maxdepth 1 -type f -name '*.conf' -print 2>/dev/null | sort
+}
+
+profile_count() {
+	local -a files=()
+	mapfile -t files < <(profile_files)
+	printf '%s' "${#files[@]}"
+}
+
+# Dynamic profile picker using the "Superior Pattern" (numeric menu tags mapped
+# to real profile file paths via an associative array `value_map`).
+# Returns: 0 (selected -> REPLY), 1 (cancelled or no profiles), 2 (all invalid).
+profile_choose() {
+	local title="$1" prompt="$2"
+	local file chosen_num i=1
+	local -a files=() menu=()
+	local -A value_map=()
+
+	REPLY=""
+	mapfile -t files < <(profile_files)
+	((${#files[@]} > 0)) || return 1
+
+	for file in "${files[@]}"; do
+		if profile_load "$file"; then
+			menu+=("$i" "${P[NAME]} — ${P[TARGET]} (${P[SIZE]} @ ${P[FPS]} fps)")
+			value_map["$i"]="$file"
+			((i++))
+		fi
+	done
+
+	((${#value_map[@]} > 0)) || return 2
+
+	chosen_num="$(tui_menu "$title" "$prompt" "${menu[@]}")" || return 1
+	[[ -n "$chosen_num" && -v "value_map[$chosen_num]" ]] || return 1
+	REPLY="${value_map[$chosen_num]}"
+}
+
+# Wrapper that surfaces a friendly message when no profiles (or no valid ones) exist.
+profile_choose_or_warn() {
+	local title="$1" prompt="$2" rc=0
+	if (($(profile_count) == 0)); then
+		info "No profiles found.\n\nCreate a profile first using:\nProfile Manager -> Create a new profile"
+		return 1
+	fi
+	profile_choose "$title" "$prompt" || rc=$?
+	if ((rc == 2)); then
+		warn "No valid profiles were found.\n\nPlease inspect or recreate your saved profiles."
+	fi
+	return "$rc"
+}
+
+validate_ssh_target() {
+	[[ "$1" == *@* ]] || {
+		warn "SSH target must be in USER@HOST format."
+		return 1
+	}
+}
+
+# Use 10# prefix in arithmetic checks so leading zeros (e.g. 08) aren't parsed as octal.
+validate_ssh_port() {
+	[[ "$1" =~ ^[0-9]+$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)) || {
+		warn "SSH port must be between 1 and 65535."
+		return 1
+	}
+}
+
+# Return 0 if `P` satisfies all field constraints; otherwise warn and return 1.
+# Numeric bounds use `10#` so values with leading zeros (e.g. 08) aren't read as octal.
+validate_profile() {
+	validate_ssh_target "${P[TARGET]}" || return 1
+	validate_ssh_port "${P[SSH_PORT]}" || return 1
+	[[ "${P[SIZE]}" =~ ^[0-9]{2,5}x[0-9]{2,5}$ ]] || {
+		warn "Resolution must look like 1280x720."
+		return 1
+	}
+	[[ "${P[FPS]}" =~ ^[0-9]{1,3}$ ]] && ((10#${P[FPS]} >= 1 && 10#${P[FPS]} <= 120)) || {
+		warn "FPS must be between 1 and 120."
+		return 1
+	}
+	[[ "${P[CRF]}" =~ ^[0-9]{1,2}$ ]] && ((10#${P[CRF]} >= 0 && 10#${P[CRF]} <= 51)) || {
+		warn "CRF must be between 0 and 51."
+		return 1
+	}
+	[[ "${P[INPUT_FORMAT]}" == "auto" || "${P[INPUT_FORMAT]}" == "mjpeg" || "${P[INPUT_FORMAT]}" == "yuyv422" ]] || {
+		warn "Input format must be mjpeg, yuyv422, or auto."
+		return 1
+	}
+	[[ "${P[SAVE_MODE]}" =~ ^(none|local|remote|both)$ ]] || {
+		warn "Invalid recording destination."
+		return 1
+	}
+	[[ "${P[DISPLAY_MODE]}" =~ ^(live|silent)$ ]] || {
+		warn "Invalid display mode."
+		return 1
+	}
+	if [[ "${P[DISPLAY_MODE]}" == "silent" && "${P[SAVE_MODE]}" == "none" ]]; then
+		warn "Silent mode requires a recording destination. Choose local, remote, or both."
+		return 1
+	fi
+}
+
+# Interactive create/edit wizard operating on global `P`.
+# Args: mode ("create" | "edit"), optional existing_file path (required for "edit").
+# When renaming in edit mode, the old `.conf` file is removed after saving the new one.
+profile_wizard() {
+	local mode="$1" existing_file="${2:-}"
+	local item key prompt value destination
+
+	if [[ "$mode" == "edit" ]]; then
+		profile_load "$existing_file" || {
+			error "The selected profile could not be read."
+			return 1
+		}
+	else
+		profile_defaults
+	fi
+
+	tui_input "$APP_NAME - Profile" "Profile name:" "${P[NAME]}" || return 1
+	P[NAME]="$(safe_profile_name "$REPLY")"
+	[[ -n "${P[NAME]}" ]] || {
+		warn "Profile name cannot be empty."
+		return 1
+	}
+
+	for item in "${PROFILE_TEXT_FIELDS[@]}"; do
+		key="${item%%|*}"
+		prompt="${item#*|}"
+		tui_input "$APP_NAME - Profile" "${prompt}:" "${P[$key]}" || return 1
+		P["$key"]="$REPLY"
+	done
+
+	value="$(tui_menu "$APP_NAME - Recording destination" "Where should recordings be saved?" \
+		none "Do not save a recording" \
+		local "Save on this machine" \
+		remote "Save on the webcam machine" \
+		both "Save on both machines")" || return 1
+	P[SAVE_MODE]="$value"
+
+	value="$(tui_menu "$APP_NAME - Display mode" "Choose how this profile should run:" \
+		live "Live preview (opens video/audio playback)" \
+		silent "Silent recording (no preview window or audio playback)")" || return 1
+	P[DISPLAY_MODE]="$value"
+
+	if [[ "${P[SAVE_MODE]}" == "local" || "${P[SAVE_MODE]}" == "both" ]]; then
+		tui_input "$APP_NAME - Local recording" "Local output file or directory (auto-timestamped; leave blank for default):" "${P[LOCAL_FILE]}" || return 1
+		P[LOCAL_FILE]="$REPLY"
+	else
+		P[LOCAL_FILE]=""
+	fi
+
+	if [[ "${P[SAVE_MODE]}" == "remote" || "${P[SAVE_MODE]}" == "both" ]]; then
+		tui_input "$APP_NAME - Remote recording" "Remote output file or directory (auto-timestamped; leave blank for default):" "${P[REMOTE_FILE]}" || return 1
+		P[REMOTE_FILE]="$REPLY"
+	else
+		P[REMOTE_FILE]=""
+	fi
+
+	if tui_yesno_default "$APP_NAME - Microphone" "Automatically unmute the remote default microphone before capture?" "${P[UNMUTE_REMOTE]}"; then
+		P[UNMUTE_REMOTE]="true"
+	else
+		P[UNMUTE_REMOTE]="false"
+	fi
+
+	validate_profile || return 1
+
+	destination="$(profile_file_for_name "${P[NAME]}")" || {
+		warn "Profile name contains no valid characters."
+		return 1
+	}
+	if [[ "$mode" == "create" && -e "$destination" ]]; then
+		warn "A profile with that name already exists."
+		return 1
+	fi
+	if [[ "$mode" == "edit" ]]; then
+		if [[ "$destination" != "$existing_file" && -e "$destination" ]]; then
+			warn "Another profile already uses that name."
+			return 1
+		fi
+		profile_save "$destination"
+		[[ "$destination" == "$existing_file" ]] || rm -f -- "$existing_file"
+	else
+		profile_save "$destination"
+	fi
+	log "Saved profile: ${P[NAME]}"
+	info "Profile '${P[NAME]}' was saved successfully."
+}
+
+# --- Profile Manager CRUD action handlers (all operate via profile_choose_or_warn) ---
+
+profile_list() {
+	local file summary=""
+	while IFS= read -r file; do
+		if profile_load "$file"; then
+			summary+="${P[NAME]}\n  Target: ${P[TARGET]}:${P[SSH_PORT]}\n  ${P[SIZE]} @ ${P[FPS]} fps | ${P[DISPLAY_MODE]} | save: ${P[SAVE_MODE]}\n\n"
+		fi
+	done < <(profile_files)
+
+	if [[ -z "$summary" ]]; then
+		info "No profiles found."
+	else
+		tui_scrollmsg "$APP_NAME - Saved Profiles" "$summary"
+	fi
+}
+
+profile_edit() {
+	local selected
+	profile_choose_or_warn "$APP_NAME - Update Profile" "Select a profile to update:" || return 0
+	selected="$REPLY"
+	profile_wizard edit "$selected" || true
+}
+
+profile_duplicate() {
+	local selected new_name destination
+	profile_choose_or_warn "$APP_NAME - Duplicate Profile" "Select a profile to duplicate:" || return 0
+	selected="$REPLY"
+
+	profile_load "$selected" || {
+		error "Could not load profile."
+		return 1
+	}
+	tui_input "$APP_NAME - Duplicate Profile" "Name for the copy:" "${P[NAME]}" || return 0
+	new_name="$(safe_profile_name "$REPLY")"
+	[[ -n "$new_name" ]] || {
+		warn "Name cannot be empty."
+		return 1
+	}
+	destination="$(profile_file_for_name "$new_name")" || {
+		warn "Profile name contains no valid characters."
+		return 1
+	}
+	[[ ! -e "$destination" ]] || {
+		warn "A profile with that name already exists."
+		return 1
+	}
+
+	P[NAME]="$new_name"
+	profile_save "$destination"
+	log "Duplicated profile as: $new_name"
+	info "Profile duplicated as '${new_name}'."
+}
+
+profile_delete() {
+	local selected name
+	profile_choose_or_warn "$APP_NAME - Delete Profile" "Select a profile to delete:" || return 0
+	selected="$REPLY"
+
+	profile_load "$selected" || {
+		error "Could not load profile."
+		return 1
+	}
+	name="${P[NAME]}"
+
+	if confirm "Permanently delete profile '${name}'?"; then
+		rm -f -- "$selected"
+		log "Deleted profile: $name"
+		info "Profile '${name}' was deleted."
+	fi
+}
+
+# Loop through Profile Manager actions until the user selects Back or cancels.
+profile_manager() {
+	local choice
+	while true; do
+		choice="$(tui_menu "$APP_NAME - Profile Manager" "Manage saved webcam profiles." \
+			create "Create a new profile" \
+			list "List / inspect profiles" \
+			edit "Update an existing profile" \
+			duplicate "Duplicate a profile" \
+			delete "Delete a profile" \
+			back "Return to main menu")" || return 0
+
+		case "$choice" in
+		create) profile_wizard create || true ;;
+		list) profile_list ;;
+		edit) profile_edit ;;
+		duplicate) profile_duplicate || true ;;
+		delete) profile_delete ;;
+		back) return 0 ;;
+		esac
+	done
+}
+
+# ==============================================================================
+# SECTION 7: SSH Transport & Remote Dependency Management
+# ==============================================================================
+
+# Populate SSH_ARGS. Pass "-t" for interactive commands (e.g. remote sudo
+# package installation), or omit / pass "-T" for streaming/non-TTY commands.
+ssh_args() {
+	local tty_flag="${1:--T}"
+	SSH_ARGS=(
+		"$tty_flag" -x -p "${P[SSH_PORT]}"
+		-o ForwardX11=no
+		-o ForwardAgent=no
+		-o ConnectTimeout=10
+		-o ServerAliveInterval=5
+		-o ServerAliveCountMax=3
+		-o StrictHostKeyChecking=ask
+	)
+}
+
+remote_run() {
+	ssh "${SSH_ARGS[@]}" "${P[TARGET]}" "$@"
+}
+
+# Test basic SSH reachability to P[TARGET]:P[SSH_PORT]; shows an error dialog on failure.
+verify_ssh_connection() {
+	ssh_args
+	tui_infobox "$APP_NAME - SSH Connection" "Testing SSH connection to ${P[TARGET]}..."
+	if ! remote_run 'printf "SSH connection OK\n"' >/dev/null 2>&1; then
+		error "Could not connect to ${P[TARGET]}.\n\nCheck the hostname, network, SSH service, credentials, and SSH key configuration."
+		return 1
+	fi
+}
+
+# Probe the remote host using POSIX /bin/sh (not bash) so we can detect if bash
+# itself is missing, as well as core utilities, FFmpeg, FFmpeg codecs/devices,
+# v4l-utils (v4l2-ctl), and audio unmute utilities (wpctl/pactl/amixer).
+remote_dependency_check() {
+	remote_run 'sh -s' <<'REMOTE_CHECK'
+set -u
+command -v bash >/dev/null 2>&1 || echo "DEP_MISSING:bash"
+command -v grep >/dev/null 2>&1 || echo "DEP_MISSING:grep"
+command -v v4l2-ctl >/dev/null 2>&1 || echo "DEP_MISSING:v4l-utils"
+
+for cmd in mkdir dirname du id sleep seq; do
+	if ! command -v "$cmd" >/dev/null 2>&1; then
+		echo "DEP_MISSING:coreutils"
+		break
+	fi
+done
+
+if ! command -v ffmpeg >/dev/null 2>&1; then
+	echo "DEP_MISSING:ffmpeg"
+elif command -v grep >/dev/null 2>&1; then
+	DEVICES="$(ffmpeg -hide_banner -devices 2>&1 || true)"
+	ENCODERS="$(ffmpeg -hide_banner -encoders 2>&1 || true)"
+	# Require 'D' (demux/input) capability on v4l2 and pulse devices, not just 'E' (mux).
+	printf '%s\n' "$DEVICES" | grep -qE '^[[:space:]]*D[E[:space:]][[:space:]]+([^[:space:]]*,)?(v4l2|video4linux2)([[:space:],]|$)' || echo "DEP_CAP_MISSING:v4l2"
+	printf '%s\n' "$DEVICES" | grep -qE '^[[:space:]]*D[E[:space:]][[:space:]]+([^[:space:]]*,)?pulse([[:space:],]|$)' || echo "DEP_CAP_MISSING:pulse"
+	printf '%s\n' "$ENCODERS" | grep -qE '^[[:space:]]*V[^[:space:]]*[[:space:]]+libx264([[:space:]]|$)' || echo "DEP_CAP_MISSING:libx264"
+	printf '%s\n' "$ENCODERS" | grep -qE '^[[:space:]]*A[^[:space:]]*[[:space:]]+aac([[:space:]]|$)' || echo "DEP_CAP_MISSING:aac"
+fi
+
+has_audio_ctrl=0
+for cmd in wpctl pactl amixer; do
+	if command -v "$cmd" >/dev/null 2>&1; then
+		echo "DEP_AUDIO_TOOL:$cmd"
+		has_audio_ctrl=1
+	fi
+done
+[ "$has_audio_ctrl" -eq 1 ] || echo "DEP_OPT_MISSING:audio_ctrl"
+REMOTE_CHECK
+}
+
+# Parse line-oriented status markers emitted by `remote_dependency_check`:
+#   DEP_MISSING:<pkg>          - required remote package missing (bash/grep/coreutils/v4l-utils/ffmpeg)
+#   DEP_CAP_MISSING:<cap>      - remote FFmpeg lacks input/encoder (v4l2/pulse/libx264/aac)
+#   DEP_AUDIO_TOOL:<cmd>       - available unmute utility (wpctl/pactl/amixer)
+#   DEP_OPT_MISSING:audio_ctrl - none of the unmute utilities were found
+# Populates REMOTE_MISSING_PKGS, REMOTE_MISSING_CAPS, REMOTE_AUDIO_TOOLS, REMOTE_NEED_AUDIO_CTRL.
+parse_remote_check_result() {
+	local output="$1" line
+	REMOTE_MISSING_PKGS=()
+	REMOTE_MISSING_CAPS=()
+	REMOTE_AUDIO_TOOLS=()
+	REMOTE_NEED_AUDIO_CTRL=false
+
+	while IFS= read -r line; do
+		case "$line" in
+		DEP_MISSING:*) REMOTE_MISSING_PKGS+=("${line#DEP_MISSING:}") ;;
+		DEP_CAP_MISSING:*) REMOTE_MISSING_CAPS+=("${line#DEP_CAP_MISSING:}") ;;
+		DEP_OPT_MISSING:audio_ctrl) REMOTE_NEED_AUDIO_CTRL=true ;;
+		DEP_AUDIO_TOOL:*) REMOTE_AUDIO_TOOLS+=("${line#DEP_AUDIO_TOOL:}") ;;
+		esac
+	done <<<"$output"
+}
+
+# Install logical dependency keys (bash, coreutils, grep, ffmpeg, v4l-utils,
+# audio_ctrl) on the remote host over an interactive SSH PTY so sudo can prompt.
+remote_install_packages() {
+	local -a deps=("$@")
+	local -a saved_ssh_args=("${SSH_ARGS[@]}")
+	local quoted_deps="" dep remote_cmd installer_script rc=0
+
+	((${#deps[@]} > 0)) || return 0
+
+	for dep in "${deps[@]}"; do
+		quoted_deps+=" $(posix_quote "$dep")"
+	done
+
+	installer_script='
+set -eu
+if command -v apt-get >/dev/null 2>&1; then
+	PM="apt"
+elif command -v dnf >/dev/null 2>&1; then
+	PM="dnf"
+elif command -v pacman >/dev/null 2>&1; then
+	PM="pacman"
+elif command -v zypper >/dev/null 2>&1; then
+	PM="zypper"
+else
+	echo "Unsupported package manager on remote host." >&2
+	exit 1
+fi
+
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+	if command -v sudo >/dev/null 2>&1; then
+		SUDO="sudo"
+	else
+		echo "sudo is required on the remote host to install packages." >&2
+		exit 1
+	fi
+fi
+
+PKGS=""
+for dep in "$@"; do
+	case "$dep:$PM" in
+	bash:*|coreutils:*|grep:*|ffmpeg:*|v4l-utils:*) pkg="$dep" ;;
+	audio_ctrl:pacman) pkg="libpulse" ;;
+	audio_ctrl:*) pkg="pulseaudio-utils" ;;
+	*) pkg="$dep" ;;
+	esac
+	case " $PKGS " in
+	*" $pkg "*) ;;
+	*) PKGS="${PKGS:+$PKGS }$pkg" ;;
+	esac
+done
+
+echo "Installing on remote host ($PM): $PKGS"
+case "$PM" in
+apt) $SUDO apt-get update && $SUDO apt-get install -y $PKGS ;;
+dnf) $SUDO dnf install -y $PKGS ;;
+pacman) $SUDO pacman -Sy --needed --noconfirm $PKGS ;;
+zypper) $SUDO zypper --non-interactive install $PKGS ;;
+esac
+'
+
+	remote_cmd="sh -c $(posix_quote "$installer_script") _${quoted_deps}"
+	log "Installing remote packages on ${P[TARGET]}: $(join_spaces "${deps[@]}")"
+	ssh_args -t
+	run_with_tty ssh "${SSH_ARGS[@]}" "${P[TARGET]}" "$remote_cmd" || rc=$?
+	SSH_ARGS=("${saved_ssh_args[@]}")
+	return "$rc"
+}
+
+# Verify all remote dependencies and capabilities. Prompts to install any
+# missing remote packages; pass "show_summary" to display a full status report.
+check_remote_dependencies() {
+	local mode="${1:-session}"
+	local result status=0 pkg pkg_list cap cap_msg="" tools_label
+	local -a requested_pkgs=() still_missing=()
+
+	result="$(remote_dependency_check 2>&1)" || status=$?
+	if ((status != 0)); then
+		error "Remote dependency check failed on ${P[TARGET]} (exit $status):\n\n$result"
+		return 1
+	fi
+
+	parse_remote_check_result "$result"
+	requested_pkgs=("${REMOTE_MISSING_PKGS[@]}")
+
+	if [[ "$REMOTE_NEED_AUDIO_CTRL" == "true" && ("${P[UNMUTE_REMOTE]:-true}" == "true" || "$mode" == "show_summary") ]]; then
+		if confirm "No audio control utility (wpctl, pactl, or amixer) was found on ${P[TARGET]}.\n\nAuto-unmuting the remote microphone requires one of these tools.\n\nInstall pulseaudio-utils (pactl) on ${P[TARGET]}?"; then
+			requested_pkgs+=(audio_ctrl)
+		fi
+	fi
+
+	if ((${#requested_pkgs[@]} > 0)); then
+		pkg_list="$(printf ' - %s\n' "${requested_pkgs[@]}")"
+		confirm "Missing required software on ${P[TARGET]}:\n\n${pkg_list}\nAttempt to install on the remote machine? You may be prompted for the remote sudo password." || return 1
+
+		if ! remote_install_packages "${requested_pkgs[@]}"; then
+			pause_terminal "Remote installation failed. Press Enter to continue..."
+			error "Remote package installation failed on ${P[TARGET]}."
+			return 1
+		fi
+
+		pause_terminal "Remote installation finished. Press Enter to verify..."
+		status=0
+		result="$(remote_dependency_check 2>&1)" || status=$?
+		if ((status != 0)); then
+			error "Unable to verify remote dependencies after installation:\n\n$result"
+			return 1
+		fi
+
+		parse_remote_check_result "$result"
+		for pkg in "${requested_pkgs[@]}"; do
+			[[ "$pkg" == "audio_ctrl" ]] && continue
+			for cap in "${REMOTE_MISSING_PKGS[@]}"; do
+				[[ "$cap" == "$pkg" ]] && still_missing+=("$pkg")
+			done
+		done
+		if ((${#still_missing[@]} > 0)); then
+			error "Still missing required remote dependencies after installation:\n\n$(join_spaces "${still_missing[@]}")"
+			return 1
+		fi
+	fi
+
+	if ((${#REMOTE_MISSING_CAPS[@]} > 0)); then
+		for cap in "${REMOTE_MISSING_CAPS[@]}"; do
+			case "$cap" in
+			v4l2) cap_msg+="- Missing V4L2 input device support (-f v4l2)\n" ;;
+			pulse) cap_msg+="- Missing PulseAudio/PipeWire-Pulse input support (-f pulse)\n" ;;
+			libx264) cap_msg+="- Missing libx264 H.264 video encoder (-c:v libx264; e.g. Fedora ffmpeg-free lacks libx264—install full ffmpeg from RPM Fusion)\n" ;;
+			aac) cap_msg+="- Missing AAC audio encoder (-c:a aac)\n" ;;
+			esac
+		done
+		warn "The remote FFmpeg build on ${P[TARGET]} is missing required capabilities:\n\n${cap_msg}\nInstall a full FFmpeg build with V4L2, PulseAudio, libx264, and AAC support on the remote host."
+		return 1
+	fi
+
+	if [[ "$mode" == "show_summary" ]]; then
+		tools_label="None (auto-unmute unavailable)"
+		((${#REMOTE_AUDIO_TOOLS[@]} > 0)) && tools_label="$(join_spaces "${REMOTE_AUDIO_TOOLS[@]}")"
+		info "Remote host ${P[TARGET]} passed all dependency checks:\n\n- Bash & core utilities: OK\n- FFmpeg binary: OK\n- V4L2 & PulseAudio inputs: OK\n- libx264 & AAC encoders: OK\n- v4l-utils (v4l2-ctl): OK\n- Audio control tools: ${tools_label}"
+	fi
+}
+
+check_remote_from_menu() {
+	local mode="custom" selected=""
+
+	if (($(profile_count) > 0)); then
+		mode="$(tui_menu "$APP_NAME - Remote Dependencies" "Choose which remote host to check:" \
+			profile "Use a saved webcam profile" \
+			custom "Enter SSH target and port manually")" || return 0
+	fi
+
+	if [[ "$mode" == "profile" ]]; then
+		profile_choose_or_warn "$APP_NAME - Remote Dependencies" "Select a profile to check its remote machine:" || return 0
+		selected="$REPLY"
+		profile_load "$selected" || {
+			error "Could not load the selected profile."
+			return 1
+		}
+	else
+		profile_defaults
+		tui_input "$APP_NAME - Remote Dependencies" "Remote SSH target (USER@HOST):" "${P[TARGET]}" || return 0
+		P[TARGET]="$REPLY"
+		tui_input "$APP_NAME - Remote Dependencies" "Remote SSH port:" "${P[SSH_PORT]}" || return 0
+		P[SSH_PORT]="$REPLY"
+		validate_ssh_target "${P[TARGET]}" || return 1
+		validate_ssh_port "${P[SSH_PORT]}" || return 1
+	fi
+
+	verify_ssh_connection || return 1
+	check_remote_dependencies "show_summary"
+}
+
+# ==============================================================================
+# SECTION 8: Recording Paths & Remote Capture Script Builder
+# ==============================================================================
+
+# Always mux as Matroska (.mkv), preserving any extension the user supplied.
+ensure_recording_extension() {
+	local path="$1"
+	if [[ -n "$path" && "${path##*/}" != *.* ]]; then
+		path+=".mkv"
+	fi
+	printf '%s' "$path"
+}
+
+# Resolve a recording output path with timestamping and `.mkv` defaulting:
+#   1. Empty path          -> <default_dir>/webcam_<stamp>.mkv
+#   2. Dir or trailing "/" -> <path>/webcam_<stamp>.mkv
+#   3. Contains {timestamp} -> replaces placeholder and ensures an extension
+#   4. Any other filename  -> inserts `_<stamp>` before the extension (adding `.mkv` if none)
+# Args: path, default_dir, stamp, is_local ("true" enables tilde expansion and local -d check).
+timestamp_recording_path() {
+	local path="$1" default_dir="$2" stamp="$3" is_local="${4:-false}"
+	local default_base="webcam_${stamp}.mkv"
+	local dir_part="" file_part stem ext
+
+	if [[ -z "$path" ]]; then
+		printf '%s/%s' "${default_dir%/}" "$default_base"
+		return 0
+	fi
+
+	if [[ "$is_local" == "true" ]]; then
+		path="$(expand_tilde "$path")"
+	fi
+
+	if [[ "$path" == */ || ("$is_local" == "true" && -d "$path") ]]; then
+		printf '%s/%s' "${path%/}" "$default_base"
+		return 0
+	fi
+
+	if [[ "$path" == *"{timestamp}"* ]]; then
+		path="${path//\{timestamp\}/$stamp}"
+		ensure_recording_extension "$path"
+		return 0
+	fi
+
+	path="$(ensure_recording_extension "$path")"
+	file_part="$path"
+	if [[ "$path" == */* ]]; then
+		dir_part="${path%/*}/"
+		file_part="${path##*/}"
+	fi
+
+	if [[ "$file_part" == ?*.* ]]; then
+		stem="${file_part%.*}"
+		ext=".${file_part##*.}"
+		printf '%s%s_%s%s' "$dir_part" "$stem" "$stamp" "$ext"
+	else
+		printf '%s%s_%s' "$dir_part" "$file_part" "$stamp"
+	fi
+}
+
+# Compute session LOCAL_FILE and REMOTE_FILE globals according to P[SAVE_MODE].
+make_default_recording_paths() {
+	local stamp local_dir="$HOME"
+	stamp="$(date +%F_%H-%M-%S)"
+	[[ -d "$HOME/Videos" ]] && local_dir="$HOME/Videos"
+
+	if [[ "${P[SAVE_MODE]}" == "local" || "${P[SAVE_MODE]}" == "both" ]]; then
+		LOCAL_FILE="$(timestamp_recording_path "${P[LOCAL_FILE]}" "$local_dir" "$stamp" true)"
+	else
+		LOCAL_FILE=""
+	fi
+	if [[ "${P[SAVE_MODE]}" == "remote" || "${P[SAVE_MODE]}" == "both" ]]; then
+		REMOTE_FILE="$(timestamp_recording_path "${P[REMOTE_FILE]}" "~" "$stamp" false)"
+	else
+		REMOTE_FILE=""
+	fi
+}
+
+# Generate the remote bash script stored in `REMOTE_SCRIPT`.
+# Local parameters are safely shell-quoted so paths with spaces or special
+# characters cannot cause remote command injection.
+build_remote_script() {
+	local unmute="$1" vdev="$2" adev="$3" size="$4" fps="$5" fmt="$6" crf="$7" bitrate="$8" remote_file="$9"
+	local fmt_args=""
+	[[ "$fmt" == "auto" ]] || fmt_args="-input_format $(printf '%q' "$fmt")"
+
+	REMOTE_SCRIPT=$(
+		cat <<EOF
+set -Eeuo pipefail
+# Prevent X11/Wayland prompts on the remote host and ensure PipeWire/PulseAudio
+# sockets resolve correctly in non-interactive SSH sessions.
+unset DISPLAY WAYLAND_DISPLAY XAUTHORITY
+export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/\$(id -u)}"
+export PULSE_SERVER="\${PULSE_SERVER:-unix:\${XDG_RUNTIME_DIR}/pulse/native}"
+
+if [[ "$unmute" == "true" ]]; then
+  if command -v wpctl >/dev/null 2>&1; then
+    wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0 2>/dev/null || true
+    wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 1.0 2>/dev/null || true
+  elif command -v pactl >/dev/null 2>&1; then
+    pactl set-source-mute @DEFAULT_SOURCE@ 0 2>/dev/null || true
+  fi
+  command -v amixer >/dev/null 2>&1 && amixer sset Capture cap >/dev/null 2>&1 || true
+fi
+
+REMOTE_OUT=${remote_file@Q}
+if [[ -n "\$REMOTE_OUT" ]]; then
+  case "\$REMOTE_OUT" in
+    "~/"*) REMOTE_OUT="\$HOME/\${REMOTE_OUT:2}" ;;
+    "~") REMOTE_OUT="\$HOME" ;;
+  esac
+  mkdir -p "\$(dirname "\$REMOTE_OUT")"
+  # Escape characters special to FFmpeg's tee muxer target list (\ : | [ ]).
+  OUT_ESC="\${REMOTE_OUT//\\\\/\\\\\\\\}"
+  OUT_ESC="\${OUT_ESC//:/\\\\:}"
+  OUT_ESC="\${OUT_ESC//|/\\\\|}"
+  OUT_ESC="\${OUT_ESC//[/\\\\[}"
+  OUT_ESC="\${OUT_ESC//]/\\\\]}"
+  OUT_ARGS=(-f tee "[f=matroska]pipe:1|[f=matroska]\${OUT_ESC}")
+else
+  OUT_ARGS=(-f matroska pipe:1)
+fi
+
+# Duplicate SSH stdin onto FD 3 before starting FFmpeg with </dev/null.
+# A background watcher blocks reading FD 3; when the local side closes control.fifo
+# (via exec 3>&-), FD 3 sees EOF and gracefully sends SIGINT -> SIGTERM -> SIGKILL
+# so FFmpeg writes Matroska cues/headers cleanly before exiting.
+exec 3<&0
+ffmpeg -nostdin -hide_banner -loglevel warning \\
+  -thread_queue_size 1024 -f v4l2 $fmt_args \\
+  -framerate $(printf '%q' "$fps") -video_size $(printf '%q' "$size") -i $(printf '%q' "$vdev") \\
+  -thread_queue_size 1024 -f pulse -fragment_size 1024 -i $(printf '%q' "$adev") \\
+  -map 0:v -map 1:a \\
+  -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -crf $(printf '%q' "$crf") -g $((10#$fps * 2)) \\
+  -c:a aac -ac 2 -ar 48000 -b:a $(printf '%q' "$bitrate") \\
+  -flags +global_header "\${OUT_ARGS[@]}" < /dev/null &
+FFPID=\$!
+(
+  while IFS= read -r _ <&3; do
+    :
+  done
+  if kill -0 "\$FFPID" 2>/dev/null; then
+    kill -INT "\$FFPID" 2>/dev/null || true
+    for _ in \$(seq 1 30); do
+      kill -0 "\$FFPID" 2>/dev/null || exit 0
+      sleep 0.1
+    done
+    kill -TERM "\$FFPID" 2>/dev/null || true
+    for _ in \$(seq 1 10); do
+      kill -0 "\$FFPID" 2>/dev/null || exit 0
+      sleep 0.1
+    done
+    kill -KILL "\$FFPID" 2>/dev/null || true
+  fi
+) &
+WPID=\$!
+exec 3<&-
+wait "\$FFPID" || true
+kill "\$WPID" 2>/dev/null || true
+wait "\$WPID" 2>/dev/null || true
+if [[ -n "\$REMOTE_OUT" && -s "\$REMOTE_OUT" ]]; then
+  echo "REMOTE_RECORDING=\$REMOTE_OUT" >&2
+  du -h "\$REMOTE_OUT" >&2 || true
+fi
+EOF
+	)
+}
+
+# ==============================================================================
+# SECTION 9: Session Lifecycle & Cleanup
+# ==============================================================================
+
+# Idempotently stop the active session:
+# 1. Close FD 3 (control.fifo) so the remote watcher sends SIGINT to FFmpeg.
+# 2. Wait briefly for SSH & tee to finish flushing the Matroska stream.
+# 3. Escalate to SIGTERM / SIGKILL on bg.pids and the pipeline subshell if needed.
+# 4. Remove temporary FIFOs and report/prune the local recording file.
+cleanup_session() {
+	local i pid
+	local -a bg_pids=()
+
+	[[ "${SESSION_ACTIVE:-false}" == "true" || -n "${TMP_DIR:-}" ]] || return 0
+
+	if [[ -n "${TMP_DIR:-}" && -d "$TMP_DIR" ]]; then
+		printf '\nFinalizing recording...\n'
+		# Close FD 3 without redirecting FD 2 on a bare `exec` (which would send
+		# subsequent whiptail stderr UI output to /dev/null).
+		{ exec 3>&-; } 2>/dev/null || true
+
+		if [[ -n "${SESSION_PID:-}" ]] && kill -0 "$SESSION_PID" 2>/dev/null; then
+			for ((i = 0; i < 20; i++)); do
+				kill -0 "$SESSION_PID" 2>/dev/null || break
+				sleep 0.25
+			done
+		fi
+
+		if [[ -f "$TMP_DIR/bg.pids" ]]; then
+			mapfile -t bg_pids <"$TMP_DIR/bg.pids" 2>/dev/null || true
+		fi
+		for pid in "${bg_pids[@]}"; do
+			[[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null || true
+		done
+
+		if [[ -n "${SESSION_PID:-}" ]] && kill -0 "$SESSION_PID" 2>/dev/null; then
+			kill -TERM "$SESSION_PID" 2>/dev/null || true
+			for ((i = 0; i < 10; i++)); do
+				kill -0 "$SESSION_PID" 2>/dev/null || break
+				sleep 0.1
+			done
+			for pid in "${bg_pids[@]}"; do
+				[[ -n "$pid" ]] && kill -KILL "$pid" 2>/dev/null || true
+			done
+			kill -KILL "$SESSION_PID" 2>/dev/null || true
+		fi
+
+		[[ -z "${SESSION_PID:-}" ]] || wait "$SESSION_PID" 2>/dev/null || true
+		rm -rf -- "$TMP_DIR"
+		TMP_DIR=""
+		SESSION_PID=""
+	fi
+
+	if [[ -n "${LOCAL_FILE:-}" && -f "$LOCAL_FILE" ]]; then
+		if [[ -s "$LOCAL_FILE" ]]; then
+			printf '\nLocal recording saved: %s (%s)\n' "$LOCAL_FILE" "$(du -h "$LOCAL_FILE" | awk '{print $1}')"
+		else
+			rm -f -- "$LOCAL_FILE"
+			printf '\nNo local recording was produced.\n'
+		fi
+		LOCAL_FILE=""
+	fi
+	SESSION_ACTIVE=false
+}
+
+# Signal handler active only while a capture session is running.
+# Calls cleanup_session and intentionally returns (instead of exiting) so control
+# falls through to pause_terminal and back to the main menu.
+session_interrupt() {
+	trap '' INT TERM
+	printf '\nStopping session and finalizing recording...\n'
+	cleanup_session
+}
+
+# Ensure the parent directory exists for LOCAL_FILE and confirm before overwriting.
+prepare_local_recording() {
+	[[ -n "$LOCAL_FILE" ]] || return 0
+	mkdir -p "$(dirname "$LOCAL_FILE")" || {
+		error "Could not create the local recording directory."
+		return 1
+	}
+	if [[ -e "$LOCAL_FILE" ]]; then
+		confirm "The local output file already exists:\n\n$LOCAL_FILE\n\nOverwrite it?" || return 1
+		: >"$LOCAL_FILE"
+	fi
+}
+
+confirm_session_start() {
+	if [[ "${P[DISPLAY_MODE]}" == "silent" ]]; then
+		whiptail --title "$APP_NAME - Silent Recording" --yesno \
+			"Start SILENT recording?\n\nNo video window will be opened and no audio will be played locally.\n\nProfile: ${P[NAME]}\nRemote: ${P[TARGET]}\nLocal output: ${LOCAL_FILE:-Not enabled}\nRemote output: ${REMOTE_FILE:-Not enabled}\n\nThe terminal will remain available for status and Ctrl+C will stop recording." "$WT_HEIGHT" "$WT_WIDTH"
+	else
+		whiptail --title "$APP_NAME - Live Preview" --yesno \
+			"Start live webcam preview?\n\nProfile: ${P[NAME]}\nRemote: ${P[TARGET]}\nResolution: ${P[SIZE]} @ ${P[FPS]} fps\n\nThe preview window will open on this machine." "$WT_HEIGHT" "$WT_WIDTH"
+	fi
+}
+
+# Pipeline plumbing uses three FIFOs:
+#   - control.fifo: Held open read-write on FD 3 ONLY by this parent shell.
+#     Child subshells close FD 3 (`3>&-`) so `exec 3>&-` in cleanup_session
+#     immediately delivers EOF to SSH stdin, signaling remote FFmpeg to stop.
+#   - pipe.fifo: Connects SSH stdout to `tee` for optional local recording.
+#   - stream.fifo: Feeds live Matroska bytes from `tee` into `ffplay`.
+launch_capture_pipeline() {
+	local remote_command="bash -c $(posix_quote "$REMOTE_SCRIPT")"
+	local pipe_fifo bg_pids_file tee_file tee_out
+
+	TMP_DIR="$(mktemp -d)"
+	chmod 700 "$TMP_DIR"
+	CTRL_FIFO="$TMP_DIR/control.fifo"
+	STREAM_FIFO="$TMP_DIR/stream.fifo"
+	pipe_fifo="$TMP_DIR/pipe.fifo"
+	bg_pids_file="$TMP_DIR/bg.pids"
+	mkfifo "$CTRL_FIFO" "$STREAM_FIFO" "$pipe_fifo"
+	: >"$bg_pids_file"
+	exec 3<>"$CTRL_FIFO"
+
+	if [[ "${P[DISPLAY_MODE]}" == "silent" && -z "$LOCAL_FILE" ]]; then
+		{
+			ssh "${SSH_ARGS[@]}" "${P[TARGET]}" "$remote_command" \
+				<"$CTRL_FIFO" >/dev/null &
+			printf '%s\n' "$!" >"$bg_pids_file"
+			wait
+		} 3>&- &
+	else
+		tee_file="${LOCAL_FILE:-/dev/null}"
+		tee_out="$STREAM_FIFO"
+		[[ "${P[DISPLAY_MODE]}" == "silent" ]] && tee_out="/dev/null"
+		{
+			ssh "${SSH_ARGS[@]}" "${P[TARGET]}" "$remote_command" \
+				<"$CTRL_FIFO" >"$pipe_fifo" &
+			local ssh_proc=$!
+			tee --output-error=warn-nopipe "$tee_file" <"$pipe_fifo" >"$tee_out" &
+			local tee_proc=$!
+			printf '%s\n%s\n' "$ssh_proc" "$tee_proc" >"$bg_pids_file"
+			wait
+		} 3>&- &
+	fi
+
+	SESSION_PID=$!
+	SESSION_ACTIVE=true
+}
+
+# Block until the session ends: wait on the pipeline subshell in silent mode, or
+# run ffplay in live mode (`3>&-` keeps control.fifo held solely by this parent shell).
+wait_for_session() {
+	if [[ "${P[DISPLAY_MODE]}" == "silent" ]]; then
+		tui_infobox "$APP_NAME - Recording" \
+			"SILENT RECORDING ACTIVE\n\nNo video/audio preview is being displayed.\n\nProfile: ${P[NAME]}\nRemote: ${P[TARGET]}\n\nPress Ctrl+C in this terminal to stop and finalize the recording."
+		printf 'Silent recording active for profile: %s\n' "${P[NAME]}"
+		printf 'No video window or local audio playback is active.\n'
+		printf 'Press Ctrl+C to stop recording and finalize the file.\n\n'
+		wait "$SESSION_PID" || true
+	else
+		printf 'Live preview active. Press q in the video window or Ctrl+C in this terminal to stop.\n'
+		ffplay -hide_banner -loglevel warning \
+			-window_title "Remote Webcam (${P[TARGET]})" \
+			-f matroska -probesize 65536 -analyzeduration 500000 \
+			-fflags nobuffer -flags low_delay -framedrop -autoexit - <"$STREAM_FIFO" 3>&- || true
+	fi
+}
+
+# Orchestrate a full webcam session: validate profile, verify local/remote deps,
+# prepare recording paths, launch the FIFO pipeline, wait, clean up, and pause.
+start_session() {
+	local selected_file="$1"
+
+	profile_load "$selected_file" || {
+		error "Could not load the selected profile."
+		return 1
+	}
+	validate_profile || return 1
+
+	if [[ "${P[DISPLAY_MODE]}" == "live" ]]; then
+		ensure_local_ffplay || return 1
+	fi
+
+	verify_ssh_connection || return 1
+	check_remote_dependencies || return 1
+
+	make_default_recording_paths
+	prepare_local_recording || return 1
+	confirm_session_start || return 1
+
+	build_remote_script \
+		"${P[UNMUTE_REMOTE]}" "${P[VIDEO_DEV]}" "${P[AUDIO_DEV]}" \
+		"${P[SIZE]}" "${P[FPS]}" "${P[INPUT_FORMAT]}" "${P[CRF]}" \
+		"${P[AUDIO_BITRATE]}" "$REMOTE_FILE"
+
+	launch_capture_pipeline
+	trap 'session_interrupt' INT TERM
+	log "Started ${P[DISPLAY_MODE]} session using profile ${P[NAME]}"
+
+	wait_for_session
+
+	cleanup_session
+	trap 'exit 130' INT TERM
+	pause_terminal
+}
+
+# ==============================================================================
+# SECTION 10: Menus & Application Entrypoint
+# ==============================================================================
+
+dependency_manager() {
+	local choice
+	while true; do
+		choice="$(tui_menu "$APP_NAME - Dependency Manager" \
+			"Check and install required software on the local and/or remote machine." \
+			local "Check & install local machine dependencies" \
+			remote "Check & install remote machine dependencies" \
+			both "Check & install both local and remote dependencies" \
+			back "Return to main menu")" || return 0
+
+		case "$choice" in
+		local) check_local_dependencies || true ;;
+		remote) check_remote_from_menu || true ;;
+		both)
+			check_local_dependencies || true
+			check_remote_from_menu || true
+			;;
+		back) return 0 ;;
+		esac
+	done
+}
+
+# --- Main Menu action handlers ---
+
+handle_start_session() {
+	if (($(profile_count) == 0)); then
+		tui_infobox "$APP_NAME - No Profiles" \
+			"No webcam profiles are available.\n\nCreate a profile first using:\n\nProfile Manager -> Create a new profile"
+		sleep 2
+		return 0
+	fi
+	profile_choose_or_warn "$APP_NAME - Start Session" "Choose a webcam profile:" || return 0
+	start_session "$REPLY" || true
+}
+
+view_logs() {
+	if command_exists less; then
+		less "$LOG_FILE"
+	else
+		tui_textbox "$APP_NAME - Log" "$LOG_FILE"
+	fi
+}
+
+main_menu() {
+	local choice
+	while true; do
+		choice="$(tui_menu "$APP_NAME" \
+			"SSH webcam streaming and recording manager\n\nSaved profiles: $(profile_count)\nConfiguration: $CONFIG_DIR" \
+			start "Start webcam session" \
+			profiles "Profile manager (CRUD)" \
+			deps "Dependency manager" \
+			logs "View application log" \
+			config "Open configuration directory" \
+			exit "Exit application")" || choice="exit"
+
+		case "$choice" in
+		start) handle_start_session ;;
+		profiles) profile_manager ;;
+		deps) dependency_manager ;;
+		logs) view_logs ;;
+		config) info "Configuration and profiles are stored in:\n\n$CONFIG_DIR\n\nLogs:\n$LOG_FILE" ;;
+		exit)
+			if confirm "Exit ${APP_NAME}?"; then
+				log "Application exited."
+				clear 2>/dev/null || true
+				printf '%s\n' "$APP_NAME - Goodbye."
+				exit 0
+			else
+				echo "Exit canceled by user."
+				exit 0
+			fi
+			;;
+		esac
+	done
+}
+
+# Entrypoint: enforce interactive TTY, install EXIT/INT/TERM traps, bootstrap
+# local dependencies, initialize XDG directories/log, and enter main_menu.
+main() {
+	if [[ ! -t 0 || ! -t 1 ]]; then
+		printf 'This application requires an interactive terminal.\n' >&2
+		exit 1
+	fi
+
+	trap 'cleanup_session' EXIT
+	trap 'exit 130' INT TERM
+
+	bootstrap_dependencies
+	mkdir -p "$PROFILE_DIR" "$LOG_DIR"
+	touch "$LOG_FILE"
+	chmod 600 "$LOG_FILE" 2>/dev/null || true
+	log "Application started."
+	main_menu
+}
+
+# Only auto-run when executed directly so helper functions can be sourced for testing.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	main "$@"
+fi

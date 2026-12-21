@@ -1,0 +1,388 @@
+#!/bin/bash
+
+# Program to convert virtual machine image files (.VDI, .VHD, .VHDX, .VMDK, .QCOW, .QCOW2, .QED, .IMG, .BIN) to another format
+
+# Check if qemu-img is installed and show install instructions if not
+if ! command -v qemu-img &>/dev/null; then
+	echo "qemu-img could not be found. Please install it to use this script."
+	echo "For Debian/Ubuntu: sudo apt install qemu-utils"
+	echo "For Fedora: sudo dnf install qemu-img"
+	echo "For Arch: sudo pacman -S qemu"
+	exit 1
+fi
+
+# Spinner animation function
+fun_spinner_braille() {
+	local message="${1:-Processing...}"
+	local spin_chars='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+	local i=0
+	while :; do
+		i=$(((i + 1) % ${#spin_chars}))
+		printf "\r[%s] %s" "${spin_chars:$i:1}" "$message"
+		sleep 0.08 # A faster sleep time makes the animation smoother.
+	done
+}
+
+# Spinner animation trigger function - call just before a long-running action.
+SPINNER_ANIMATION_TRIGGER() {
+	local message="${1:-Converting $SELECTED_IMAGE_FILE_CHOICE_FINAL_FILE from $SELECTED_IMAGE_FILE_CHOICE_EXTENSION to $SELECTED_IMAGE_FILE_FORMAT_TO_CONVERT_TO format...}"
+	tput civis 2>/dev/null || true # Hide the cursor
+	fun_spinner_braille "$message" &
+	SPINNER_PID=$!
+	# Set a trap to kill spinner and restore cursor if script is interrupted.
+	trap 'kill "$SPINNER_PID" 2>/dev/null; wait "$SPINNER_PID" 2>/dev/null; rm -f "$CONVERT_ERR_LOG"; tput cnorm 2>/dev/null || true; echo; exit 130' INT TERM
+}
+
+# Spinner cleanup function to restore cursor visibility and report outcome
+SPINNER_ANIMATION_CLEANUP() {
+	local exit_status="${1:-0}"
+	kill "$SPINNER_PID" 2>/dev/null
+	wait "$SPINNER_PID" 2>/dev/null
+	tput cnorm 2>/dev/null || true # Restore the cursor
+	trap - INT TERM                # Clear the trap
+	printf "\r\033[K"              # Clear the spinner line
+	if [ "$exit_status" -eq 0 ]; then
+		echo "Task complete."
+	else
+		echo "Task failed."
+	fi
+}
+
+# Shared helper to validate, prompt for format/destination, confirm, and convert the selected image
+function FUNCTION_CONVERT_SELECTED_IMAGE {
+	local ask_output_dir="${1:-false}"
+
+	# Extract and lowercase the file extension
+	# ${VAR##*.} removes everything up to the last dot; ${VAR,,} lowercases it
+	local filename="${SELECTED_IMAGE_FILE_CHOICE_FINAL_FILE##*/}"
+	if [[ "$filename" != *.* ]]; then
+		echo "SELECTED IMAGE FILE HAS NO FILENAME EXTENSION .... EXITING"
+		whiptail --backtitle "Selected image file has no filename extension." --title "Selected image file has no filename extension." --msgbox "Selected image file has no filename extension." 0 0
+		exit 1
+	fi
+
+	SELECTED_IMAGE_FILE_CHOICE_EXTENSION="${filename##*.}"
+	SELECTED_IMAGE_FILE_CHOICE_EXTENSION="${SELECTED_IMAGE_FILE_CHOICE_EXTENSION,,}"
+
+	if [ -z "$SELECTED_IMAGE_FILE_CHOICE_EXTENSION" ]; then
+		echo "SELECTED IMAGE FILE HAS NO FILENAME EXTENSION .... EXITING"
+		whiptail --backtitle "Selected image file has no filename extension." --title "Selected image file has no filename extension." --msgbox "Selected image file has no filename extension." 0 0
+		exit 1
+	fi
+
+	# Validate extension (lowercased above so .VDI, .QCOW2, etc. are accepted)
+	if [[ ! "$SELECTED_IMAGE_FILE_CHOICE_EXTENSION" =~ ^(vdi|vhd|vhdx|vmdk|qcow|qcow2|qed|img|bin)$ ]]; then
+		echo "Invalid file extension: $SELECTED_IMAGE_FILE_CHOICE_EXTENSION"
+		whiptail --backtitle "Invalid file extension" --title "Invalid file extension" --msgbox "Invalid file extension: $SELECTED_IMAGE_FILE_CHOICE_EXTENSION" 0 0
+		exit 1
+	fi
+
+	# Choose format to convert to
+	SELECTED_IMAGE_FILE_FORMAT_TO_CONVERT_TO=$(whiptail --backtitle "Select VM Image File Format to Convert To" \
+		--title "Virtual Machine Image Format Converter" \
+		--menu "Choose a format to convert to:" 0 0 9 \
+		"vdi" "VirtualBox Disk Image" \
+		"vhd" "Virtual Hard Disk" \
+		"vhdx" "Hyper-V Virtual Hard Disk v2" \
+		"vmdk" "VMware Virtual Machine Disk" \
+		"qcow" "QEMU Copy On Write (outputs qcow2)" \
+		"qcow2" "QEMU Copy On Write" \
+		"qed" "QEMU Enhanced Disk Format" \
+		"img" "Raw Disk Image" \
+		"bin" "Binary Disk Image" 3>&1 1>&2 2>&3)
+
+	# Check if user cancelled
+	if [ $? -ne 0 ] || [ -z "$SELECTED_IMAGE_FILE_FORMAT_TO_CONVERT_TO" ]; then
+		echo "User cancelled the operation."
+		exit 1
+	fi
+
+	# Normalize input format for qemu-img
+	local input_format="$SELECTED_IMAGE_FILE_CHOICE_EXTENSION"
+	if [ "$input_format" == "img" ] || [ "$input_format" == "bin" ]; then
+		input_format="raw"
+	elif [ "$input_format" == "vhd" ]; then
+		input_format="vpc"
+	fi
+
+	# Normalize output format and output file extension for qemu-img
+	# 'qcow' outputs the modern 'qcow2' format and '.qcow2' extension
+	local output_format="$SELECTED_IMAGE_FILE_FORMAT_TO_CONVERT_TO"
+	local output_ext="$SELECTED_IMAGE_FILE_FORMAT_TO_CONVERT_TO"
+	case "$SELECTED_IMAGE_FILE_FORMAT_TO_CONVERT_TO" in
+	vhd)
+		output_format="vpc"
+		;;
+	qcow | qcow2)
+		output_format="qcow2"
+		output_ext="qcow2"
+		;;
+	img | bin)
+		output_format="raw"
+		;;
+	esac
+
+	# Check if the selected output format/extension is already the same as the original
+	# (Also prevents qcow2 -> qcow from bypassing this check and overwriting the source .qcow2)
+	if [ "$SELECTED_IMAGE_FILE_FORMAT_TO_CONVERT_TO" == "$SELECTED_IMAGE_FILE_CHOICE_EXTENSION" ] || [ "$output_ext" == "$SELECTED_IMAGE_FILE_CHOICE_EXTENSION" ]; then
+		echo "Selected format is the same as the original format. No conversion needed."
+		whiptail --title "No Conversion Needed" --msgbox "Selected format ($output_ext) is the same as the original format ($SELECTED_IMAGE_FILE_CHOICE_EXTENSION). No conversion needed." 0 0
+		exit 1
+	fi
+
+	# Determine output directory
+	local source_dir
+	source_dir="$(dirname "$SELECTED_IMAGE_FILE_CHOICE_FINAL_FILE")"
+	local output_dir="$source_dir"
+
+	if [ "$ask_output_dir" == "true" ]; then
+		local output_dir_choice
+		output_dir_choice=$(whiptail --backtitle "Select Output Directory" \
+			--title "Output Directory" \
+			--menu "Where should the converted image be saved?" 0 0 2 \
+			"1" "Current directory ($PWD)" \
+			"2" "Same directory as source image ($source_dir)" 3>&1 1>&2 2>&3)
+
+		if [ $? -ne 0 ] || [ -z "$output_dir_choice" ]; then
+			echo "User cancelled the operation."
+			exit 1
+		fi
+
+		if [ "$output_dir_choice" == "1" ]; then
+			output_dir="$PWD"
+		else
+			output_dir="$source_dir"
+		fi
+	fi
+
+	# Verify output directory is writable
+	if [ ! -d "$output_dir" ] || [ ! -w "$output_dir" ]; then
+		echo "Output directory is not writable: $output_dir"
+		whiptail --title "Permission Error" --msgbox "Output directory is not writable:\n$output_dir" 0 0
+		exit 1
+	fi
+
+	# Construct final output path
+	local output_file="${output_dir}/${filename%.*}.${output_ext}"
+	local output_file_canon
+	output_file_canon="$(realpath -m "$output_file")"
+
+	# Safety check: never overwrite the source image in place
+	if [ "$output_file_canon" == "$SELECTED_IMAGE_FILE_CHOICE_FINAL_FILE" ]; then
+		echo "Output file path matches the source file. Aborting to prevent overwriting the original image."
+		whiptail --title "Refusing to Overwrite Source" --msgbox "Output file path matches the source file:\n$output_file\n\nAborting to prevent overwriting the original image." 0 0
+		exit 1
+	fi
+
+	# Warn if the destination file already exists
+	if [ -e "$output_file" ]; then
+		if ! whiptail --title "File Already Exists" --defaultno --yesno "The destination file already exists:\n\n$output_file\n\nDo you want to overwrite it?" 0 0; then
+			echo "Operation cancelled to avoid overwriting existing file: $output_file"
+			exit 1
+		fi
+	fi
+
+	# Sanity check confirmation
+	echo -e "Will convert:\n  Source:      $SELECTED_IMAGE_FILE_CHOICE_FINAL_FILE\n  Destination: $output_file\n  Format:      [ $SELECTED_IMAGE_FILE_CHOICE_EXTENSION ] -> [ $output_ext ]\n"
+	echo -e "Press [Enter] to continue or [Ctrl+C] to cancel"
+
+	read -r confirm
+	if [ -n "$confirm" ]; then
+		echo "Unexpected input detected. Only press [Enter] to proceed. Exiting."
+		exit 1
+	fi
+
+	echo -e "\nFinal confirmation: Are you absolutely sure? This will begin the conversion."
+	echo -e "Press [Enter] again to proceed or [Ctrl+C] to abort."
+
+	read -r final_confirm
+	if [ -n "$final_confirm" ]; then
+		echo "Unexpected input. Only press [Enter] to proceed. Exiting."
+		exit 1
+	fi
+
+	# Perform conversion and capture stderr so errors display cleanly after stopping the spinner
+	CONVERT_ERR_LOG=$(mktemp)
+	SPINNER_ANIMATION_TRIGGER "Converting $filename from $SELECTED_IMAGE_FILE_CHOICE_EXTENSION to $output_ext format..."
+	qemu-img convert -f "$input_format" -O "$output_format" "$SELECTED_IMAGE_FILE_CHOICE_FINAL_FILE" "$output_file" 2>"$CONVERT_ERR_LOG"
+	local convert_status=$?
+	SPINNER_ANIMATION_CLEANUP "$convert_status"
+
+	if [ "$convert_status" -ne 0 ]; then
+		echo "Conversion failed (exit code $convert_status):"
+		cat "$CONVERT_ERR_LOG"
+		rm -f "$CONVERT_ERR_LOG"
+		exit "$convert_status"
+	fi
+
+	rm -f "$CONVERT_ERR_LOG"
+	echo "Saved converted image to: $output_file"
+}
+
+function FUNCTION_CONVERT_VIRT_MACHINE_IMG_FILE_IN_PWD {
+	# Collect image files safely (handles spaces and special characters)
+	local -a image_files=()
+	mapfile -d '' -t image_files < <(
+		find . -maxdepth 1 -type f \( -iname "*.vdi" -o -iname "*.vhd" -o -iname "*.vhdx" -o -iname "*.vmdk" -o -iname "*.qcow" -o -iname "*.qcow2" -o -iname "*.qed" -o -iname "*.img" -o -iname "*.bin" \) -printf "%f\0" | sort -z
+	)
+
+	# Exit if no image files found
+	if [ "${#image_files[@]}" -eq 0 ]; then
+		echo "No virtual machine image files found in current directory."
+		whiptail --backtitle "No virtual machine image files found in current directory." --title "No virtual machine image files found in current directory." --msgbox "No virtual machine image files found in current directory." 0 0
+		exit 1
+	fi
+
+	# Build whiptail menu arguments as an array so filenames with spaces stay intact
+	local -a menu_entries=()
+	local idx=1
+	local file
+	for file in "${image_files[@]}"; do
+		menu_entries+=("$idx" "$file")
+		idx=$((idx + 1))
+	done
+
+	local menu_height="${#image_files[@]}"
+
+	# Show menu and capture selected item number
+	SELECTED_IMAGE_FILE_CHOICE=$(whiptail --backtitle "Select VM Image File to Convert" \
+		--title "Virtual Machine Image Selector" \
+		--menu "Choose a file to convert:" 0 0 "$menu_height" "${menu_entries[@]}" 3>&1 1>&2 2>&3)
+
+	if [ $? -ne 0 ] || [ -z "$SELECTED_IMAGE_FILE_CHOICE" ]; then
+		echo "User cancelled the operation."
+		exit 1
+	fi
+
+	local selected_file_name="${image_files[$((SELECTED_IMAGE_FILE_CHOICE - 1))]}"
+	SELECTED_IMAGE_FILE_CHOICE_FINAL_FILE=$(realpath -- "$selected_file_name")
+
+	# Ask user whether to output to $PWD or the source image's directory
+	FUNCTION_CONVERT_SELECTED_IMAGE "true"
+}
+
+function FUNCTION_CONVERT_VIRT_MACHINE_IMG_FILE_IN_OTHER_DIR {
+	INPUTTED_IMG_FILE=$(whiptail --backtitle "Input Virtual Machine Image/Disk File Path" --title "Input Virtual Machine Image/Disk File Path" --inputbox "Input Virtual Machine Image/Disk File Path" 0 0 3>&1 1>&2 2>&3)
+
+	# Check if user cancelled
+	if [ $? -ne 0 ] || [ -z "$INPUTTED_IMG_FILE" ]; then
+		echo "User cancelled the operation. exiting."
+		whiptail --backtitle "User cancelled the operation." --title "User cancelled the operation." --msgbox "User cancelled the operation." 0 0
+		exit 1
+	fi
+
+	# Sanitize input before checking if the file exists
+	# 1. Remove leading and trailing whitespace
+	INPUTTED_IMG_FILE="${INPUTTED_IMG_FILE#"${INPUTTED_IMG_FILE%%[![:space:]]*}"}"
+	INPUTTED_IMG_FILE="${INPUTTED_IMG_FILE%"${INPUTTED_IMG_FILE##*[![:space:]]}"}"
+
+	# 2. If not already an existing path, strip matching surrounding quotes or unescape backslash-escaped characters
+	if [ ! -f "$INPUTTED_IMG_FILE" ]; then
+		if [[ "$INPUTTED_IMG_FILE" == \"*\" && ${#INPUTTED_IMG_FILE} -ge 2 ]]; then
+			INPUTTED_IMG_FILE="${INPUTTED_IMG_FILE:1:${#INPUTTED_IMG_FILE}-2}"
+		elif [[ "$INPUTTED_IMG_FILE" == \'*\' && ${#INPUTTED_IMG_FILE} -ge 2 ]]; then
+			INPUTTED_IMG_FILE="${INPUTTED_IMG_FILE:1:${#INPUTTED_IMG_FILE}-2}"
+		else
+			INPUTTED_IMG_FILE=$(printf '%s' "$INPUTTED_IMG_FILE" | sed -E 's/\\(.)/\1/g')
+		fi
+	fi
+
+	# Check if the file exists after sanitization
+	if [ ! -f "$INPUTTED_IMG_FILE" ]; then
+		echo "File not found: $INPUTTED_IMG_FILE"
+		whiptail --backtitle "File not found: $INPUTTED_IMG_FILE" --title "File not found" --msgbox "File not found: $INPUTTED_IMG_FILE" 0 0
+		exit 1
+	fi
+
+	# Get the selected file name with full path
+	SELECTED_IMAGE_FILE_CHOICE_FINAL_FILE=$(realpath -- "$INPUTTED_IMG_FILE")
+
+	# Ask user whether to output to $PWD or the source image's directory
+	FUNCTION_CONVERT_SELECTED_IMAGE "true"
+}
+
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+# (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰) (▰˘◡˘▰)
+
+function FUNCTION_SHOW_HELP {
+	whiptail --scrolltext --title "About This Script" --msgbox \
+		"**Virtual Machine Image Converter**
+
+This script converts virtual machine disk images between various formats using the 'qemu-img' utility.
+
+**Supported Formats:**
+- VDI (VirtualBox)
+- VHD (Virtual PC)
+- VHDX (Hyper-V)
+- VMDK (VMware)
+- QCOW / QCOW2 (QEMU; selecting QCOW outputs QCOW2)
+- QED (QEMU)
+- IMG / BIN (Raw disk image)
+
+**How it works:**
+1.  **Choose an action:** Use the main menu to decide how to locate your image file.
+2.  **Choose an image:** Select an image from the current directory or provide a full path.
+3.  **Choose an output format:** Select the desired format for the new image file.
+4.  **Choose an output directory:** Choose whether to save the converted file in the current directory (\$PWD) or in the same directory as the source image.
+5.  **Convert:** The script calls 'qemu-img' to perform the conversion. You will be prompted before overwriting an existing file.
+
+**Requirement:**
+This script requires 'qemu-utils' (Debian/Ubuntu) or equivalent to be installed." 0 0
+}
+
+function main_menu {
+	while true; do
+		CHOICE=$(whiptail --title "Image Converter Main Menu" --menu "Select an action:" 0 0 4 \
+			"1" "Convert image in current directory" \
+			"2" "Convert image from a specific path" \
+			"3" "Help / About" \
+			"4" "Exit" 3>&1 1>&2 2>&3)
+
+		if [ $? -ne 0 ]; then
+			echo "User aborted. Exiting."
+			exit 0
+		fi
+
+		case $CHOICE in
+		1)
+			# Check for files before calling the function
+			if find . -maxdepth 1 -type f \( -iname "*.vdi" -o -iname "*.vhd" -o -iname "*.vhdx" -o -iname "*.vmdk" -o -iname "*.qcow" -o -iname "*.qcow2" -o -iname "*.qed" -o -iname "*.img" -o -iname "*.bin" \) -print -quit | grep -q .; then
+				FUNCTION_CONVERT_VIRT_MACHINE_IMG_FILE_IN_PWD
+			else
+				whiptail --msgbox "No virtual machine image files found in the current directory." 0 0
+			fi
+			break
+			;;
+		2)
+			FUNCTION_CONVERT_VIRT_MACHINE_IMG_FILE_IN_OTHER_DIR
+			break
+			;;
+		3)
+			FUNCTION_SHOW_HELP
+			;;
+		4)
+			echo "Goodbye!"
+			exit 0
+			;;
+		esac
+	done
+}
+
+# --- Main Entry Point ---
+main_menu
